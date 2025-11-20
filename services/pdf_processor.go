@@ -3,16 +3,19 @@ package services
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"document-analysis-backend/database"
 	"document-analysis-backend/models"
 	"document-analysis-backend/utils"
 
 	"github.com/google/uuid"
-	"github.com/unidoc/unipdf/v3/extractor"
-	"github.com/unidoc/unipdf/v3/model"
+	"github.com/pdfcpu/pdfcpu/pkg/api"
+	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
 type PDFProcessor struct {
@@ -87,65 +90,49 @@ func (p *PDFProcessor) ProcessDocument(ctx context.Context, filePath string, doc
 }
 
 func (p *PDFProcessor) extractTextFromPDF(filePath string) (string, error) {
-	// Open the PDF file
-	f, err := os.Open(filePath)
+	// Create a temporary directory for extracted content
+	tempDir, err := os.MkdirTemp("", "pdfcpu_extract_*")
 	if err != nil {
-		return "", fmt.Errorf("failed to open PDF file: %w", err)
+		return "", fmt.Errorf("failed to create temp directory: %w", err)
 	}
-	defer f.Close()
+	defer os.RemoveAll(tempDir) // Clean up
 
-	// Parse the PDF
-	pdfReader, err := model.NewPdfReader(f)
+	// Create default configuration
+	config := model.NewDefaultConfiguration()
+
+	// Extract content from all pages (nil means all pages)
+	err = api.ExtractContentFile(filePath, tempDir, nil, config)
 	if err != nil {
-		return "", fmt.Errorf("failed to create PDF reader: %w", err)
+		return "", fmt.Errorf("failed to extract content from PDF: %w", err)
 	}
 
-	// Check if PDF is encrypted
-	isEncrypted, err := pdfReader.IsEncrypted()
-	if err != nil {
-		return "", fmt.Errorf("failed to check PDF encryption: %w", err)
-	}
-
-	if isEncrypted {
-		// Try to decrypt with empty password
-		auth, err := pdfReader.Decrypt([]byte(""))
-		if err != nil || !auth {
-			return "", fmt.Errorf("PDF is encrypted and requires password")
-		}
-	}
-
-	// Get number of pages
-	numPages, err := pdfReader.GetNumPages()
-	if err != nil {
-		return "", fmt.Errorf("failed to get number of pages: %w", err)
-	}
-
+	// Read the extracted text files
 	var fullText string
-
-	// Extract text from each page
-	for pageNum := 1; pageNum <= numPages; pageNum++ {
-		page, err := pdfReader.GetPage(pageNum)
+	err = filepath.WalkDir(tempDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			log.Printf("Warning: failed to get page %d: %v", pageNum, err)
-			continue
+			return err
 		}
 
-		ex, err := extractor.New(page)
-		if err != nil {
-			log.Printf("Warning: failed to create extractor for page %d: %v", pageNum, err)
-			continue
+		// Only process .txt files
+		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".txt") {
+			return nil
 		}
 
-		pageText, err := ex.ExtractText()
-		if err != nil {
-			log.Printf("Warning: failed to extract text from page %d: %v", pageNum, err)
-			continue
+		content, readErr := os.ReadFile(path)
+		if readErr != nil {
+			log.Printf("Warning: failed to read extracted file %s: %v", path, readErr)
+			return nil // Continue processing other files
 		}
 
-		fullText += pageText + "\n\n"
+		fullText += string(content) + "\n\n"
+		return nil
+	})
+
+	if err != nil {
+		return "", fmt.Errorf("failed to read extracted content: %w", err)
 	}
 
-	if fullText == "" {
+	if strings.TrimSpace(fullText) == "" {
 		return "", fmt.Errorf("no text could be extracted from PDF")
 	}
 
